@@ -1,0 +1,77 @@
+"""Minimal HTTP entry point for the FinQA development prototype."""
+import json
+from functools import lru_cache
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+from .config import settings
+from .calculator import calculate
+from .model_client import ModelConfigurationError, ask_model
+from typing import Literal
+
+from finqa_workbench.paths import ROOT
+app = FastAPI(title="FinQA 问答原型")
+
+
+class Calculation(BaseModel):
+    operation: Literal["add", "subtract", "multiply", "divide", "percent_change"]
+    cells: tuple[str, str]
+    unit_source: str | None = None
+
+
+class QuestionRequest(BaseModel):
+    sample: int = Field(ge=1)
+    calculation: Calculation | None = None
+
+
+@lru_cache(maxsize=1)
+def load_samples():
+    retrieved = json.loads((ROOT / "artifacts/bm25-dev50.json").read_text(encoding="utf8"))
+    dev = json.loads((ROOT / "data/raw/finqa/dataset/dev.json").read_text(encoding="utf8"))
+    return retrieved["samples"], {row["id"]: row for row in dev}
+
+
+@app.post("/qa")
+def answer(request: QuestionRequest):
+    samples, dev = load_samples()
+    if request.sample > len(samples):
+        raise HTTPException(404, "开发样本编号不存在")
+    item = samples[request.sample - 1]
+    evidence = [
+        {key: row[key] for key in ("key", "text", "source_anchor")}
+        for row in item["retrieved"]
+    ]
+    response = {"id": item["id"], "question": item["question"], "evidence": evidence}
+    if request.calculation:
+        plan = request.calculation
+        try:
+            result = calculate(plan.operation, plan.cells, dev[item["id"]], evidence, plan.unit_source)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {**response, "status": "calculated", "calculation": result}
+    try:
+        return {**response, **ask_model(item)}
+    except ModelConfigurationError as exc:
+        raise HTTPException(503, "模型 API 未配置或配置无效") from exc
+    except HTTPError as exc:
+        raise HTTPException(503 if exc.code == 429 else 502, "模型服务请求失败") from exc
+    except TimeoutError as exc:
+        raise HTTPException(504, "模型服务超时") from exc
+    except URLError as exc:
+        status = 504 if isinstance(exc.reason, TimeoutError) else 502
+        raise HTTPException(status, "模型服务连接失败或超时") from exc
+    except (ValueError, TypeError, KeyError, IndexError) as exc:
+        raise HTTPException(502, "模型服务未返回有效的结构化答案") from exc
+
+
+@app.get("/health")
+def health_check():
+    return {
+        "status": "ok",
+        "model_configured": settings.is_configured,
+        "model": settings.model if settings.model else None,
+        "api_base_url": settings.api_base_url if settings.api_base_url else None,
+    }
