@@ -29,6 +29,7 @@ class QuestionRequest(BaseModel):
     top_k: Literal[5, 10] = 5
     plan_only: bool = False
     auto_calculate: bool = False
+    fallback_to_answer: bool = False
 
 
 @lru_cache(maxsize=1)
@@ -42,6 +43,8 @@ def load_samples():
 def answer(request: QuestionRequest):
     if sum((request.plan_only, request.auto_calculate, request.calculation is not None)) > 1:
         raise HTTPException(422, "plan_only、auto_calculate 与 calculation 只能选用一种")
+    if request.fallback_to_answer and not request.auto_calculate:
+        raise HTTPException(422, "fallback_to_answer 只能与 auto_calculate 一起使用")
     samples, dev = load_samples()
     if request.sample > len(samples):
         raise HTTPException(404, "开发样本编号不存在")
@@ -73,7 +76,11 @@ def answer(request: QuestionRequest):
         if request.plan_only or request.auto_calculate:
             record = dev[item["id"]]
             planned = ask_calculation_plan(item, record)
-            if request.plan_only or planned["status"] == "no_plan":
+            if request.plan_only:
+                return {**response, **planned}
+            if planned["status"] == "no_plan":
+                if request.fallback_to_answer:
+                    return {**response, **ask_model(item), "calculation_fallback": planned}
                 return {**response, **planned}
             plan = planned["plan"]
             try:

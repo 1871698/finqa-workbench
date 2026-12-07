@@ -86,6 +86,52 @@ def test_no_plan_does_not_execute(monkeypatch):
     assert "calculation" not in body
 
 
+def test_no_plan_falls_back_using_the_same_evidence(monkeypatch):
+    items = []
+
+    def complete(item, builder):
+        name = builder(item, "offline-test")["response_format"]["json_schema"]["name"]
+        items.append(item)
+        if name == "finqa_calculation_plan":
+            return json.dumps({"plan": None, "reason": "Unsupported calculation"})
+        assert name == "finqa_answer"
+        return json.dumps({"status": "answered", "answer": "About 5.7%", "citations": ["table_5"]})
+
+    monkeypatch.setattr("finqa_workbench.model_client.complete", complete)
+    response = TestClient(app).post(
+        "/qa", json={"sample": 6, "auto_calculate": True, "fallback_to_answer": True},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert len(items) == 2 and items[0] is items[1]
+    assert body["status"] == "answered"
+    assert body["source_anchors"] == ["s6-table_5"]
+    assert body["calculation_fallback"] == {
+        "status": "no_plan", "plan": None, "reason": "Unsupported calculation",
+    }
+    assert "calculation" not in body
+
+
+@pytest.mark.parametrize(
+    ("payload", "status"),
+    [
+        ({"fallback_to_answer": True}, 422),
+        ({"auto_calculate": True, "fallback_to_answer": True}, 502),
+    ],
+)
+def test_fallback_does_not_mask_invalid_requests_or_plans(monkeypatch, payload, status):
+    def complete(item, builder):
+        assert builder(item, "offline-test")["response_format"]["json_schema"]["name"] == "finqa_calculation_plan"
+        return json.dumps({
+            "plan": {"operation": "divide", "first_cell": "table_5:1", "second_cell": "table_99:1"},
+            "reason": "Invalid plan",
+        })
+
+    monkeypatch.setattr("finqa_workbench.model_client.complete", complete)
+    response = TestClient(app).post("/qa", json={"sample": 6, **payload})
+    assert response.status_code == status
+
+
 def test_default_question_keeps_structured_answer(monkeypatch):
     def complete(item, builder):
         request = builder(item, "offline-test")
@@ -119,10 +165,14 @@ def test_text_sum_uses_distinct_original_positions(monkeypatch, mode, expected_s
         return json.dumps({"plan": {"operation": "sum", "references": list(amounts)}, "reason": "Three periods"})
 
     monkeypatch.setattr("finqa_workbench.model_client.complete", complete)
-    response = TestClient(app).post("/qa", json={"sample": 1, mode: True})
+    payload = {"sample": 1, mode: True}
+    if mode == "auto_calculate":
+        payload["fallback_to_answer"] = True
+    response = TestClient(app).post("/qa", json=payload)
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == expected_status
+    assert "calculation_fallback" not in body
     assert len(set(body["plan"]["references"])) == 3
     if mode == "plan_only":
         assert "calculation" not in body

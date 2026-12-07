@@ -37,6 +37,8 @@ python -m uvicorn finqa_workbench.api:app --reload
 
 只查看计划时使用 `{"sample":6,"plan_only":true}`。`auto_calculate`、`plan_only` 和手动 `calculation` 三种模式每次选一种。模型无法给出受支持的计划时，响应状态为 `no_plan`。
 
+如果希望在 `no_plan` 时继续普通问答，提交 `{"sample":2,"auto_calculate":true,"fallback_to_answer":true}`。回退使用同一份检索证据，并在 `calculation_fallback` 中保留无计划原因。请求或计划校验出错时仍返回原来的错误状态。
+
 ## 复现实验
 
 完成上面的数据准备后，在仓库根目录运行以下命令。前两条为离线检索评估，后面三条通过本地配置调用模型服务。
