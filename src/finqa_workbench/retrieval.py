@@ -17,12 +17,16 @@ def candidates(sample):
     return evidence
 
 
-def rank(question, evidence):
-    terms = [Counter(tokens(text)) for _, text in evidence]
+def percent_normalized_tokens(text):
+    return ["percent" if token == "percentage" else token for token in tokens(text)]
+
+
+def rank(question, evidence, *, tokenize=tokens):
+    terms = [Counter(tokenize(text)) for _, text in evidence]
     lengths = [sum(row.values()) for row in terms]
     average = sum(lengths) / len(lengths) or 1
     frequencies = Counter(term for row in terms for term in row)
-    query = set(tokens(question))
+    query = set(tokenize(question))
     scores = []
     for i, row in enumerate(terms):
         normalization = 1.5 * (0.25 + 0.75 * lengths[i] / average)

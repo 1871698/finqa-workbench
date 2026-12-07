@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from .config import settings
 from .calculator import calculate
 from .model_client import ModelConfigurationError, ask_model
+from .retrieval import candidates, rank
 from typing import Literal
 
 from finqa_workbench.paths import ROOT
@@ -25,6 +26,7 @@ class Calculation(BaseModel):
 class QuestionRequest(BaseModel):
     sample: int = Field(ge=1)
     calculation: Calculation | None = None
+    top_k: Literal[5, 10] = 5
 
 
 @lru_cache(maxsize=1)
@@ -40,6 +42,17 @@ def answer(request: QuestionRequest):
     if request.sample > len(samples):
         raise HTTPException(404, "开发样本编号不存在")
     item = samples[request.sample - 1]
+    if request.top_k == 10:
+        source = candidates(dev[item["id"]])
+        ranked = rank(item["question"], source)
+        item = {
+            **item,
+            "retrieved": [
+                {"key": key, "text": text, "source_anchor": f"s{request.sample}-{key}"}
+                for index, _ in ranked[:10]
+                for key, text in [source[index]]
+            ],
+        }
     evidence = [
         {key: row[key] for key in ("key", "text", "source_anchor")}
         for row in item["retrieved"]

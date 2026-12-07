@@ -74,9 +74,15 @@ def ask_model(sample):
         settings.validate()
     except ValueError as exc:
         raise ModelConfigurationError(str(exc)) from exc
+    payload = build_request(sample, settings.model)
+    if os.environ.get("FINQA_RESPONSE_FORMAT") == "json_object":
+        payload["response_format"] = {"type": "json_object"}
+        payload["messages"][0]["content"] += (
+            " Return exactly one JSON object matching this schema: " + json.dumps(SCHEMA)
+        )
     request = Request(
         settings.api_base_url + "/chat/completions",
-        data=json.dumps(build_request(sample, settings.model), ensure_ascii=False).encode("utf-8"),
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {settings.api_key}"},
         method="POST",
     )
