@@ -8,8 +8,8 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from .config import settings
-from .calculator import calculate
-from .model_client import ModelConfigurationError, ask_model
+from .calculator import calculate, calculate_text_amounts
+from .model_client import ModelConfigurationError, ask_calculation_plan, ask_model
 from .retrieval import candidates, rank
 from typing import Literal
 
@@ -18,7 +18,7 @@ app = FastAPI(title="FinQA 问答原型")
 
 
 class Calculation(BaseModel):
-    operation: Literal["add", "subtract", "multiply", "divide", "percent_change"]
+    operation: Literal["add", "subtract", "multiply", "divide", "percent_change", "percent_of"]
     cells: tuple[str, str]
     unit_source: str | None = None
 
@@ -27,6 +27,8 @@ class QuestionRequest(BaseModel):
     sample: int = Field(ge=1)
     calculation: Calculation | None = None
     top_k: Literal[5, 10] = 5
+    plan_only: bool = False
+    auto_calculate: bool = False
 
 
 @lru_cache(maxsize=1)
@@ -38,6 +40,8 @@ def load_samples():
 
 @app.post("/qa")
 def answer(request: QuestionRequest):
+    if sum((request.plan_only, request.auto_calculate, request.calculation is not None)) > 1:
+        raise HTTPException(422, "plan_only、auto_calculate 与 calculation 只能选用一种")
     samples, dev = load_samples()
     if request.sample > len(samples):
         raise HTTPException(404, "开发样本编号不存在")
@@ -66,6 +70,20 @@ def answer(request: QuestionRequest):
             raise HTTPException(422, str(exc)) from exc
         return {**response, "status": "calculated", "calculation": result}
     try:
+        if request.plan_only or request.auto_calculate:
+            record = dev[item["id"]]
+            planned = ask_calculation_plan(item, record)
+            if request.plan_only or planned["status"] == "no_plan":
+                return {**response, **planned}
+            plan = planned["plan"]
+            try:
+                if plan["operation"] in ("sum", "average"):
+                    result = calculate_text_amounts(plan["operation"], plan["references"], evidence)
+                else:
+                    result = calculate(plan["operation"], plan["cells"], record, evidence, None, infer_units=True)
+            except ValueError as exc:
+                raise HTTPException(502, f"模型生成的计算计划无法执行：{exc}") from exc
+            return {**response, **planned, "status": "calculated", "calculation": result}
         return {**response, **ask_model(item)}
     except ModelConfigurationError as exc:
         raise HTTPException(503, "模型 API 未配置或配置无效") from exc

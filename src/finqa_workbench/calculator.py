@@ -6,21 +6,173 @@ from decimal import Decimal, localcontext
 from pathlib import Path
 
 from finqa_workbench.paths import ROOT
-OPERATIONS = ("add", "subtract", "multiply", "divide", "percent_change")
+OPERATIONS = ("add", "subtract", "multiply", "divide", "percent_change", "percent_of")
 NUMBER = re.compile(r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 CELL = re.compile(r"(table_[1-9]\d*):([1-9]\d*)")
+TEXT_AMOUNT = re.compile(
+    r"(?<![\w.,+(-])(?P<parenthesis>\(\s*)?(?P<currency>\$\s*)?"
+    r"(?P<value>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"\s+(?P<scale>thousand|million|billion)s?\b(?(parenthesis)\s*\))",
+    re.I,
+)
 
 
 def parse_cell(raw):
     value = raw.strip()
-    if value.startswith("(") and value.endswith(")"):
-        value = "-" + value[1:-1].strip()
+    negative = value.startswith("(") and value.endswith(")")
+    if negative:
+        value = value[1:-1].strip()
+    amount = re.fullmatch(r"([+-]?)\s*\$\s*(.+)", value)
+    if amount:
+        sign, digits = amount.groups()
+        if digits.startswith(("+", "-")):
+            raise ValueError(f"金额符号不明确：{raw!r}")
+        value = sign + digits
+    if negative:
+        if value.startswith(("+", "-")):
+            raise ValueError(f"数值符号不明确：{raw!r}")
+        value = "-" + value
     if len(value) > 60 or not NUMBER.fullmatch(value):
         raise ValueError(f"单元格不是无歧义的普通数值：{raw!r}")
     return Decimal(value.replace(",", ""))
 
 
-def calculate(operation, cells, sample, retrieved, unit_key):
+def numeric_table_cell(sample, row, column):
+    raw = sample["table"][row][column]
+    value = parse_cell(raw)
+    if "$" in raw and "table_ori" in sample:
+        original = sample["table_ori"][row][column]
+        if parse_cell(original) != value:
+            raise ValueError(f"金额与原表不一致：{raw!r}")
+    return value
+
+
+def text_amounts(retrieved):
+    """Index explicit amounts by their spans in retrieved text."""
+    amounts = {}
+    for evidence in retrieved:
+        key = evidence["key"]
+        if not key.startswith("text_"):
+            continue
+        text = evidence["text"]
+        for match in TEXT_AMOUNT.finditer(text):
+            start, end = match.span()
+            if text[:start].rstrip().endswith(("$", "+", "-", "(")):
+                continue
+            if match["parenthesis"] and match["value"].startswith(("+", "-")):
+                continue
+            raw_value = f"({match['value']})" if match["parenthesis"] else match["value"]
+            try:
+                value = parse_cell(raw_value)
+            except ValueError:
+                continue
+            reference = f"{key}:{start}-{end}"
+            scale = match["scale"].lower()
+            currency = "dollars" if match["currency"] else None
+            amounts[reference] = {
+                "reference": reference,
+                "evidence_key": key,
+                "start": start,
+                "end": end,
+                "raw": text[start:end],
+                "value": str(value),
+                "scale": scale,
+                "currency": currency,
+                "source_anchor": evidence["source_anchor"],
+            }
+    return amounts
+
+
+def calculate_text_amounts(operation, references, retrieved):
+    if operation not in ("sum", "average"):
+        raise ValueError("正文金额仅支持求和与算术平均")
+    amounts = text_amounts(retrieved)
+    if not 2 <= len(references) <= 8 or len(set(references)) != len(references):
+        raise ValueError("正文计算需要 2 至 8 个不同的金额位置")
+    if any(reference not in amounts for reference in references):
+        raise ValueError("金额位置未出现在本次检索正文中")
+    operands = [amounts[reference] for reference in references]
+    first = operands[0]
+    if any(
+        (op["evidence_key"], op["scale"], op["currency"])
+        != (first["evidence_key"], first["scale"], first["currency"])
+        for op in operands
+    ):
+        raise ValueError("正文计算要求同一证据中的金额使用同一规模与币种标记")
+    values = [Decimal(op["value"]) for op in operands]
+    with localcontext() as context:
+        sum_precision = max(value.adjusted() for value in values) - min(
+            value.as_tuple().exponent for value in values
+        ) + 3
+        context.prec = max(28, sum_precision)
+        total = sum(values, Decimal(0))
+        result = total / len(values) if operation == "average" else total
+    scale = first["scale"] + "s"
+    unit = f"{scale} of dollars" if first["currency"] else scale
+    formula = " + ".join(f"({value})" for value in values)
+    response = {
+        "operation": operation,
+        "operands": operands,
+        "formula": formula,
+        "result": format(result, "f"),
+        "result_unit": unit,
+        "unit_status": "verified" if first["currency"] else "unconfirmed",
+        "scale_source_anchor": first["source_anchor"],
+    }
+    if operation == "average":
+        response["formula"] = f"({formula}) ÷ {len(values)}"
+        response["steps"] = [
+            {"operation": "sum", "result": format(total, "f")},
+            {"operation": "divide", "divisor": len(values), "result": format(result, "f")},
+        ]
+    return response
+
+
+def automatic_units(operation, operands):
+    """Infer only units explicitly supported by a selected cell or its header."""
+    count_headers = {op["row_label"]: op for op in operands
+                     if re.match(r"number of \w", op["column_header"], re.I)}
+    units = []
+    for op in operands:
+        header = op["column_header"]
+        anchor = op["source_anchor"]
+        count = re.match(r"number of (.+)", header, re.I)
+        scale = re.search(r"\b(thousands|millions|billions) of dollars\b",
+                          f"{header} {op['row_label']}", re.I)
+        count_peer = count_headers.get(op["row_label"])
+        if count:
+            unit = ("count", count[1].casefold(), count[1])
+        elif "$" in op["raw"] and count_peer and re.search(
+            r"\bweighted average grant date fair value\b", header, re.I
+        ) and op["cell"].split(":")[0] == count_peer["cell"].split(":")[0]:
+            entity = count_peer["column_header"][len("number of "):].casefold()
+            unit = ("unit_price", entity, f"dollars per {entity}")
+        elif scale:
+            label = scale[1].casefold()
+            unit = ("money", label, f"{label} of dollars")
+        else:
+            unit = None
+        units.append(unit)
+        op["unit"] = unit[2] if unit else None
+        op["unit_source_anchor"] = anchor if unit else None
+
+    first, second = units
+    common = first and second and first[:2] == second[:2]
+    if first and second and not common and operation != "multiply":
+        raise ValueError("两个操作数的单位或金额规模不一致")
+
+    if operation in ("percent_change", "percent_of", "divide"):
+        return ("比值" if operation == "divide" else "%", bool(common))
+    if operation in ("add", "subtract") and common:
+        return first[2], True
+    if operation == "multiply" and first and second:
+        by_dimension = {unit[0]: unit[1] for unit in units}
+        if "count" in by_dimension and by_dimension["count"] == by_dimension.get("unit_price"):
+            return "dollars", True
+    return "未确认", False
+
+
+def calculate(operation, cells, sample, retrieved, unit_key, *, infer_units=False):
     if operation not in OPERATIONS or len(cells) != 2:
         raise ValueError("请选择白名单运算并提供两个单元格")
     sources = {item["key"]: item for item in retrieved}
@@ -30,12 +182,13 @@ def calculate(operation, cells, sample, retrieved, unit_key):
         if not location or location[1] not in sources:
             raise ValueError(f"单元格不在已检索的表格行中：{cell}")
         key, column = location[1], int(location[2])
-        row = sample["table"][int(key.split("_")[1])]
+        row_index = int(key.split("_")[1])
+        row = sample["table"][row_index]
         headers = sample["table"][0]
         if column >= min(len(row), len(headers)):
             raise ValueError(f"列坐标越界：{cell}")
         operands.append({
-            "value": str(parse_cell(row[column])), "raw": row[column],
+            "value": str(numeric_table_cell(sample, row_index, column)), "raw": row[column],
             "cell": cell, "column_header": headers[column], "row_label": row[0],
             "source_anchor": sources[key]["source_anchor"],
         })
@@ -50,8 +203,9 @@ def calculate(operation, cells, sample, retrieved, unit_key):
         unit = match[1].lower()
         unit_anchor = sources[unit_key]["source_anchor"]
 
+    inferred = automatic_units(operation, operands) if infer_units else None
     a, b = (Decimal(op["value"]) for op in operands)
-    if operation in ("divide", "percent_change") and b == 0:
+    if operation in ("divide", "percent_change", "percent_of") and b == 0:
         raise ValueError("分母为零")
     with localcontext() as context:
         context.prec = 28
@@ -63,17 +217,23 @@ def calculate(operation, cells, sample, retrieved, unit_key):
             result, formula = a * b, f"({a}) × ({b})"
         elif operation == "divide":
             result, formula = a / b, f"({a}) ÷ ({b})"
+        elif operation == "percent_of":
+            result, formula = a / b * 100, f"({a}) ÷ ({b}) × 100"
         else:
             result, formula = (a - b) / b * 100, f"(({a}) - ({b})) ÷ ({b}) × 100"
     result_unit = {
-        "divide": "比值", "percent_change": "%", "multiply": f"({unit})²",
+        "divide": "比值", "percent_change": "%", "percent_of": "%", "multiply": f"({unit})²",
     }.get(operation, unit)
-    return {
+    response = {
         "operation": operation, "operands": operands, "formula": formula,
         "result": format(result, "f"), "result_unit": result_unit,
         "operand_scale": unit, "scale_source_anchor": unit_anchor,
         "unit_scope": "同表且口径一致的操作数；币种及单位适用范围需按来源核对",
     }
+    if inferred is not None:
+        response["result_unit"], verified = inferred
+        response["unit_status"] = "verified" if verified else "unconfirmed"
+    return response
 
 
 def main():
