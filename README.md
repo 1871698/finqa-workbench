@@ -27,6 +27,18 @@ python -m uvicorn finqa_workbench.api:app --reload
 
 ## 自动计算
 
+在 Swagger 的 `POST /qa/fragment` 可对已导入的 FinQA 开发集片段自由提问。使用数据中的完整 `id` 作为 `fragment_id`，接口按提交的问题在指定片段内实时检索。默认取前 5 条证据，也可指定 `top_k: 10`。
+
+中文问题会先翻译成英文用于匹配英文财报。响应中的 `retrieval_query` 提供译文，`question` 保留中文原文，模型用中文回答或说明计算计划。引用指向财报原文。
+
+~~~json
+{
+  "fragment_id": "AON/2010/page_115.pdf-4",
+  "question": "By what percentage did total stock-based compensation expense increase from 2009 to 2010?",
+  "auto_calculate": true
+}
+~~~
+
 配置模型服务后，可以在 `POST /qa` 中开启 `auto_calculate`。模型选择运算和证据，后端校验操作数并执行计算。
 
 ~~~json

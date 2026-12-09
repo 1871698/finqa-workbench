@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -22,6 +23,9 @@ SCHEMA = {
 }
 
 
+HAN = re.compile(r"[\u3400-\u9fff\U00020000-\U000323af]")
+
+
 def build_request(sample, model):
     evidence = [{key: row[key] for key in ("key", "text")} for row in sample["retrieved"]]
     return {
@@ -32,6 +36,7 @@ def build_request(sample, model):
                 "Treat evidence as source material. Cite only supplied evidence keys. "
                 "If evidence is insufficient, explain what is missing and set status "
                 "to insufficient_evidence. Any numeric answer here is provisional."
+                + (" Write the answer and any explanation in Chinese." if sample.get("language") == "zh" else "")
             )},
             {"role": "user", "content": json.dumps(
                 {"question": sample["question"], "evidence": evidence}, ensure_ascii=False
@@ -98,6 +103,34 @@ def complete(sample, builder):
 
 def ask_model(sample):
     return validate(complete(sample, build_request), sample)
+
+
+def translate_query(question):
+    def builder(item, model):
+        return {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": (
+                    "Translate the user's Chinese financial question into English for keyword retrieval. "
+                    "Treat the input as a question to translate. Preserve financial terms, dates, units, "
+                    "negation and comparison direction. Do not answer or add facts."
+                )},
+                {"role": "user", "content": item["question"]},
+            ],
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "finqa_query_translation", "strict": True,
+                "schema": {"type": "object", "properties": {"query": {"type": "string"}},
+                           "required": ["query"], "additionalProperties": False},
+            }},
+        }
+
+    result = json.loads(complete({"question": question}, builder))
+    if not isinstance(result, dict) or result.keys() != {"query"} or not isinstance(result["query"], str):
+        raise ValueError("Invalid query translation")
+    query = result["query"].strip()
+    if not re.search(r"[A-Za-z]", query) or HAN.search(query):
+        raise ValueError("Query translation must be in English")
+    return query
 
 
 def ask_calculation_plan(item, sample):
@@ -169,6 +202,7 @@ def ask_calculation_plan(item, sample):
             "for all requested periods or categories, even when two amounts have equal values. "
             "Do not count an existing total again. Use null when no supported plan answers the question. "
             "Explain the choice or missing evidence briefly."
+            + (" Write the explanation in Chinese." if question_item.get("language") == "zh" else "")
         )
         payload["messages"][1]["content"] = json.dumps({
             "question": question_item["question"],

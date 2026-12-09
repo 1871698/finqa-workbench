@@ -6,6 +6,124 @@ from fastapi.testclient import TestClient
 from finqa_workbench.api import app
 
 
+@pytest.mark.parametrize("auto", [False, True])
+def test_fragment_chinese_and_english_pair(monkeypatch, auto):
+    english = "By what percentage did total stock-based compensation expense increase from 2009 to 2010?"
+    chinese = "2010 年股票薪酬费用总额比 2009 年增长了百分之多少？"
+    calls = []
+
+    def complete(item, builder):
+        request = builder(item, "offline-test")
+        name = request["response_format"]["json_schema"]["name"]
+        calls.append(name)
+        if name == "finqa_query_translation":
+            assert request["messages"][1]["content"] == chinese
+            return json.dumps({"query": english})
+        chinese_request = item["question"] == chinese
+        assert ("in Chinese" in request["messages"][0]["content"]) == chinese_request
+        assert json.loads(request["messages"][1]["content"])["question"] == item["question"]
+        if auto:
+            return json.dumps({"plan": {"operation": "percent_change", "first_cell": "table_5:1",
+                                        "second_cell": "table_5:2"}, "reason": "比较两年费用" if chinese_request else "Compare years"})
+        return json.dumps({"status": "answered", "answer": "增长约 5.74%" if chinese_request else "Up about 5.74%",
+                           "citations": ["table_5"]})
+
+    monkeypatch.setattr("finqa_workbench.model_client.complete", complete)
+    with TestClient(app) as client:
+        bodies = []
+        for question in (english, chinese):
+            response = client.post("/qa/fragment", json={"fragment_id": "AON/2010/page_115.pdf-4",
+                                                        "question": question, "auto_calculate": auto})
+            assert response.status_code == 200
+            bodies.append(response.json())
+    en, zh = bodies
+    target = "finqa_calculation_plan" if auto else "finqa_answer"
+    assert calls == [target, "finqa_query_translation", target]
+    assert en["evidence"] == zh["evidence"] and zh["retrieval_query"] == english
+    if auto:
+        assert en["calculation"] == zh["calculation"]
+        assert round(Decimal(zh["calculation"]["result"]), 2) == Decimal("5.74")
+        assert zh["reason"] == "比较两年费用"
+    else:
+        assert en["source_anchors"] == zh["source_anchors"]
+        assert zh["answer"] == "增长约 5.74%"
+
+
+def test_fragment_rejects_invalid_translation(monkeypatch):
+    monkeypatch.setattr("finqa_workbench.model_client.complete", lambda *_: '{"query":"不能用于检索"}')
+    response = TestClient(app).post("/qa/fragment", json={
+        "fragment_id": "AON/2010/page_115.pdf-4", "question": "增长多少？",
+    })
+    assert response.status_code == 502
+
+
+@pytest.mark.parametrize("has_evidence", [True, False])
+def test_fragment_fallback_stays_in_selected_fragment(monkeypatch, has_evidence):
+    selected = {"pre_text": ["Revenue was $20 million."], "post_text": [], "table": [["Metric"]]}
+    other = {"pre_text": ["CEO salary was $5 million."], "post_text": [], "table": [["Metric"]]}
+    monkeypatch.setattr("finqa_workbench.api.load_fragments", lambda: {"selected": selected, "other": other})
+    question = "收入是多少？" if has_evidence else "CEO 的工资是多少？"
+    translated = "What was revenue?" if has_evidence else "What was the CEO salary?"
+
+    def complete(item, builder):
+        request = builder(item, "offline-test")
+        name = request["response_format"]["json_schema"]["name"]
+        if name == "finqa_query_translation":
+            return json.dumps({"query": translated})
+        assert name == "finqa_answer"
+        assert json.loads(request["messages"][1]["content"]) == {
+            "question": question,
+            "evidence": [{"key": "text_0", "text": "Revenue was $20 million."},
+                         {"key": "table_0", "text": "Metric"}],
+        }
+        return json.dumps({
+            "status": "answered" if has_evidence else "insufficient_evidence",
+            "answer": "收入为 2000 万美元。" if has_evidence else "片段没有提供 CEO 的工资。",
+            "citations": ["text_0"] if has_evidence else [],
+        })
+
+    monkeypatch.setattr("finqa_workbench.model_client.complete", complete)
+    response = TestClient(app).post("/qa/fragment", json={
+        "fragment_id": "selected", "question": question,
+        "auto_calculate": True, "fallback_to_answer": True,
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == ("answered" if has_evidence else "insufficient_evidence")
+    assert body["calculation_fallback"]["status"] == "no_plan"
+    assert body["source_anchors"] == (["selected-text_0"] if has_evidence else [])
+
+
+def test_fragment_question_retrieves_using_the_supplied_question(monkeypatch):
+    record = {"pre_text": ["Rental expense was $20 million.", "Revenue was $50 million."],
+              "post_text": [], "table": [["Metric", "Amount"]]}
+    monkeypatch.setattr("finqa_workbench.api.load_fragments", lambda: {"report.pdf-1": record})
+
+    def ask(item):
+        evidence = item["retrieved"][0]
+        return {"status": "answered", "answer": evidence["text"], "citations": [evidence["key"]]}
+
+    monkeypatch.setattr("finqa_workbench.api.ask_model", ask)
+    with TestClient(app) as client:
+        for question, key in [("Rental expense?", "text_0"), ("Revenue?", "text_1")]:
+            response = client.post("/qa/fragment", json={"fragment_id": "report.pdf-1", "question": question})
+            assert response.status_code == 200
+            body = response.json()
+            assert body["id"] == "report.pdf-1" and body["question"] == question
+            assert body["citations"] == [key]
+            assert body["evidence"][0]["source_anchor"] == f"report.pdf-1-{key}"
+
+
+@pytest.mark.parametrize(
+    ("fragment_id", "question", "status"),
+    [("missing", "Revenue?", 404), (" ", "Revenue?", 422), ("report.pdf-1", " ", 422)],
+)
+def test_fragment_question_rejects_invalid_input(monkeypatch, fragment_id, question, status):
+    monkeypatch.setattr("finqa_workbench.api.load_fragments", lambda: {})
+    response = TestClient(app).post("/qa/fragment", json={"fragment_id": fragment_id, "question": question})
+    assert response.status_code == status
+
+
 def test_aon_calculation():
     response = TestClient(app).post("/qa", json={
         "sample": 6,
