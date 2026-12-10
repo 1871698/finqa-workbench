@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FinQA 财报问答</title>
+<style>
+  :root { color-scheme: light; --ink:#182b28; --muted:#4d625d; --line:#cbd9d2; --paper:#fff; --accent:#115d47; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:#edf3ef; color:var(--ink); font:16px/1.55 "Segoe UI","Microsoft YaHei",sans-serif; }
+  header { background:#112f28; color:#fff; padding:1.25rem max(1rem, calc((100vw - 1180px)/2)); display:flex; justify-content:space-between; align-items:center; gap:1rem; }
+  header h1 { font-size:1.35rem; margin:0; }
+  header a { color:#d2f2e2; white-space:nowrap; }
+  main { width:min(1180px,calc(100% - 2rem)); margin:2rem auto; display:grid; grid-template-columns:minmax(260px,1fr) minmax(0,1.8fr); gap:1rem; align-items:start; }
+  section { background:var(--paper); border:1px solid var(--line); border-radius:14px; padding:1.25rem; min-width:0; }
+  h2 { font-size:1.16rem; margin:0 0 1rem; }
+  h3 { font-size:1rem; margin:.6rem 0; }
+  form { display:grid; gap:.65rem; }
+  .filters { display:grid; grid-template-columns:1fr 1fr; gap:.65rem; }
+  label { display:grid; gap:.25rem; font-weight:600; min-width:0; }
+  input, select, textarea, button { font:inherit; min-height:44px; border:1px solid var(--line); border-radius:8px; padding:.5rem .7rem; }
+  input, select, textarea { width:100%; background:#fbfdfb; color:var(--ink); }
+  textarea { resize:vertical; }
+  button { background:#fff; color:var(--accent); cursor:pointer; }
+  button.primary, button[aria-pressed="true"] { background:var(--accent); color:#fff; border-color:var(--accent); }
+  button:disabled { opacity:.55; cursor:default; }
+  :focus-visible { outline:3px solid #357eeb; outline-offset:2px; }
+  .muted, [role="status"] { color:var(--muted); font-size:.9rem; }
+  .results { list-style:none; padding:0; display:grid; gap:.5rem; }
+  .results button { width:100%; text-align:left; overflow-wrap:anywhere; }
+  nav, .actions { display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; justify-content:space-between; }
+  .actions label { display:flex; align-items:center; font-size:.9rem; }
+  input[type=checkbox] { width:1rem; min-height:auto; accent-color:var(--accent); }
+  details { border:1px solid var(--line); border-radius:8px; margin:.75rem 0; padding:.55rem .75rem; }
+  summary { cursor:pointer; min-height:32px; }
+  .table-wrap { overflow:auto; }
+  table { border-collapse:collapse; font-size:.85rem; width:100%; }
+  td { border:1px solid var(--line); padding:.35rem .5rem; }
+  .turn { border-top:1px solid var(--line); padding:.85rem 0 0; margin-top:1rem; overflow-wrap:anywhere; }
+  .turn p { white-space:pre-wrap; margin:.4rem 0; }
+  .turn .formula { background:#edf7f0; border-radius:8px; padding:.6rem; }
+  @media(max-width:720px) { main { grid-template-columns:1fr; margin:1rem auto; } section { padding:1rem; } }
+</style>
+</head>
+<body>
+<header><h1>FinQA 财报问答</h1><a href="/docs">API 文档</a></header>
+<main>
+  <section aria-labelledby="search-title">
+    <h2 id="search-title">查找财报片段</h2>
+    <form id="search">
+      <div class="filters">
+        <label>公司代码<select id="company" name="company"><option value="">所有公司</option></select></label>
+        <label>财报年份<select id="year" name="year"><option value="">所有年份</option></select></label>
+      </div>
+      <p id="company-status" class="muted" role="status">选择公司后，年份列表会显示该公司收录的财报年份。</p>
+      <label>片段 ID（可输入部分）<input name="fragment_id" placeholder="page_115"></label>
+      <button class="primary" id="search-button">搜索</button>
+    </form>
+    <p id="search-status" role="status"></p>
+    <ul id="results" class="results"></ul>
+    <nav aria-label="搜索结果分页"><button id="previous" disabled>上一页</button><button id="next" disabled>下一页</button></nav>
+  </section>
+  <section aria-labelledby="ask-title">
+    <h2 id="ask-title">向财报提问</h2>
+    <p id="selected" class="muted" role="status">可直接提问，系统会查找相关财报片段。</p>
+    <button id="clear-fragment" type="button" hidden>改为自动查找片段</button>
+    <details id="preview" hidden><summary>预览财报片段</summary><div id="preview-content"></div></details>
+    <form id="ask">
+      <label>问题<textarea id="question" rows="3" required placeholder="例如：2010 年股票薪酬费用总额比 2009 年增长了多少？"></textarea></label>
+      <div class="actions">
+        <label><input type="checkbox" id="calculate" checked>自动计算，必要时回退问答</label>
+        <button class="primary" id="send">提交问题</button>
+      </div>
+    </form>
+    <p id="ask-status" role="status"></p>
+    <div id="answers" aria-label="当前回答"></div>
+    <details id="history" hidden>
+      <summary id="history-title">历史回答</summary>
+      <div id="past-answers"></div>
+    </details>
+  </section>
+</main>
+<script>
+  const byId = id => document.getElementById(id);
+  const searchForm = byId("search");
+  const askForm = byId("ask");
+  const pageSize = 8;
+  let filters = new URLSearchParams();
+  let offset = 0;
+  let total = 0;
+  let selectedId = "";
+  let previewVersion = 0;
+  let searching = false;
+  let asking = false;
+  let historyCount = 0;
+  let companies = [];
+
+  function node(tag, text, parent) {
+    const element = document.createElement(tag);
+    if (text !== undefined) element.textContent = text;
+    if (parent) parent.append(element);
+    return element;
+  }
+
+  async function api(path, options) {
+    const response = await fetch(path, options);
+    const body = await response.json();
+    if (!response.ok) {
+      const error = new Error(typeof body.detail === "string" ? body.detail : "请求失败（HTTP " + response.status + "）");
+      error.status = response.status;
+      throw error;
+    }
+    return body;
+  }
+
+  function updateYears() {
+    const selected = companies.find(item => item.company === byId("company").value);
+    const years = selected ? selected.years : [...new Set(companies.flatMap(item => item.years))].sort((a,b) => b-a);
+    const field = byId("year");
+    const prior = field.value;
+    field.replaceChildren(new Option("所有年份", ""));
+    for (const year of years) field.add(new Option(String(year), String(year)));
+    if (years.some(year => String(year) === prior)) field.value = prior;
+  }
+
+  async function loadCompanies() {
+    try {
+      try {
+        companies = (await api("/fragments/companies")).items;
+      } catch (error) {
+        if (error.status !== 404) throw error;
+        const limit = 100;
+        const first = await api("/fragments?limit=" + limit);
+        const remaining = await Promise.all(Array.from(
+          {length: Math.max(0, Math.ceil(first.total / limit) - 1)},
+          (_, index) => api("/fragments?limit=" + limit + "&offset=" + ((index + 1) * limit)),
+        ));
+        const grouped = new Map();
+        for (const {company, year} of [first, ...remaining].flatMap(page => page.items)) {
+          if (!grouped.has(company)) grouped.set(company, new Set());
+          grouped.get(company).add(year);
+        }
+        companies = [...grouped].sort(([a], [b]) => a.localeCompare(b))
+          .map(([company, years]) => ({company, years: [...years].sort((a,b) => b-a)}));
+      }
+      for (const item of companies) byId("company").add(new Option(item.company, item.company));
+      updateYears();
+    } catch (error) {
+      byId("company-status").textContent = "公司列表加载失败，刷新页面可重试。" + error.message;
+    }
+  }
+
+  function pagination() {
+    byId("previous").disabled = searching || offset === 0;
+    byId("next").disabled = searching || offset + pageSize >= total;
+    byId("search-button").disabled = searching;
+  }
+
+  async function search(targetOffset) {
+    searching = true;
+    pagination();
+    byId("search-status").textContent = "正在搜索片段…";
+    const params = new URLSearchParams(filters);
+    params.set("offset", targetOffset);
+    params.set("limit", pageSize);
+    try {
+      const result = await api("/fragments?" + params);
+      offset = result.offset;
+      total = result.total;
+      const list = byId("results");
+      list.replaceChildren();
+      for (const item of result.items) {
+        const button = node("button", item.fragment_id, node("li", undefined, list));
+        button.dataset.fragmentId = item.fragment_id;
+        button.setAttribute("aria-pressed", String(item.fragment_id === selectedId));
+        button.onclick = () => selectFragment(item.fragment_id);
+      }
+      byId("search-status").textContent = total
+        ? "共 " + total + " 个片段 · 显示 " + (offset + 1) + "–" + (offset + result.items.length)
+        : "未找到匹配的片段。";
+    } catch (error) {
+      byId("search-status").textContent = error.message;
+    } finally {
+      searching = false;
+      pagination();
+    }
+  }
+
+  async function selectFragment(id) {
+    selectedId = id;
+    byId("selected").textContent = id;
+    byId("clear-fragment").hidden = false;
+    byId("send").disabled = asking;
+    for (const button of byId("results").querySelectorAll("button")) {
+      button.setAttribute("aria-pressed", String(button.dataset.fragmentId === id));
+    }
+    const version = ++previewVersion;
+    const preview = byId("preview");
+    const content = byId("preview-content");
+    preview.hidden = false;
+    preview.open = false;
+    content.textContent = "正在读取片段…";
+    try {
+      const data = await api("/fragments/preview?" + new URLSearchParams({fragment_id:id}));
+      if (version !== previewVersion) return;
+      content.replaceChildren();
+      for (const sentence of data.text) node("p", sentence, content);
+      if (data.table.length) {
+        const wrap = node("div", undefined, content);
+        wrap.className = "table-wrap";
+        const body = node("tbody", undefined, node("table", undefined, wrap));
+        for (const row of data.table) {
+          const line = node("tr", undefined, body);
+          for (const cell of row) node("td", cell, line);
+        }
+      }
+    } catch (error) {
+      if (version === previewVersion) content.textContent = error.message;
+    }
+  }
+
+  function archiveCurrentAnswer() {
+    const current = byId("answers").firstElementChild;
+    if (!current) return;
+    byId("past-answers").prepend(current);
+    historyCount += 1;
+    const history = byId("history");
+    history.hidden = false;
+    history.open = false;
+    byId("history-title").textContent = "历史回答（" + historyCount + "）";
+  }
+
+  function displayAnswer(body, question, fragment) {
+    const turn = node("article", undefined, byId("answers"));
+    turn.className = "turn";
+    node("h3", question, turn);
+    if (fragment) node("small", fragment, turn).className = "muted";
+    if (body.calculation) {
+      const result = body.calculation;
+      const moneyUnits = {"dollars":"美元", "thousands of dollars":"千美元", "millions of dollars":"百万美元",
+        "billions of dollars":"十亿美元"};
+      const scales = {"thousands":"以千计","millions":"以百万计","billions":"以十亿计"};
+      const unit = result.result_unit === "未确认" ? "（金额单位未确认）"
+        : moneyUnits[result.result_unit] || (scales[result.result_unit]
+          ? "（" + scales[result.result_unit] + "，具体单位未确认）" : result.result_unit);
+      node("p", result.formula + " = " + result.result + " " + unit, turn).className = "formula";
+      if (body.reason) node("p", body.reason, turn);
+    } else {
+      if (body.status === "insufficient_evidence") node("strong", "证据不足", turn);
+      node("p", body.answer || body.reason || "未返回答案。", turn);
+    }
+    if (body.calculation_fallback) node("small", "本次使用普通问答", turn).className = "muted";
+    const cited = new Set(body.citations || []);
+    const unitSources = new Map();
+    for (const operand of body.calculation?.operands || []) {
+      cited.add(operand.evidence_key || operand.cell?.split(":")[0]);
+      if (operand.unit_source_text) unitSources.set(operand.unit_source_anchor, operand.unit_source_text);
+    }
+    const evidence = (body.evidence || []).filter(item => cited.has(item.key));
+    if (evidence.length || body.retrieval_query || unitSources.size) {
+      const details = node("details", undefined, turn);
+      node("summary", "查看证据与检索词", details);
+      if (body.retrieval_query) node("p", "检索词：" + body.retrieval_query, details);
+      for (const item of evidence) node("p", item.key + " · " + item.text, details);
+      for (const [anchor, text] of unitSources) node("p", "单位来源 · " + anchor + " · " + text, details);
+    }
+  }
+
+  searchForm.onsubmit = event => {
+    event.preventDefault();
+    filters = new URLSearchParams();
+    for (const [key, value] of new FormData(searchForm)) {
+      if (value.trim()) filters.set(key, value.trim());
+    }
+    search(0);
+  };
+  byId("previous").onclick = () => search(Math.max(0, offset - pageSize));
+  byId("company").onchange = updateYears;
+  byId("next").onclick = () => search(offset + pageSize);
+  byId("clear-fragment").onclick = () => {
+    selectedId = "";
+    previewVersion += 1;
+    byId("selected").textContent = "可直接提问，系统会查找相关财报片段。";
+    byId("clear-fragment").hidden = true;
+    byId("preview").hidden = true;
+    for (const button of byId("results").querySelectorAll("button")) {
+      button.setAttribute("aria-pressed", "false");
+    }
+  };
+  askForm.onsubmit = async event => {
+    event.preventDefault();
+    const question = byId("question").value.trim();
+    if (!question || asking) return;
+    const fragment = selectedId;
+    const automatic = byId("calculate").checked;
+    archiveCurrentAnswer();
+    asking = true;
+    byId("send").disabled = true;
+    byId("ask-status").textContent = "正在检索证据并回答…";
+    try {
+      const request = {question, top_k:10, auto_calculate:automatic, fallback_to_answer:automatic};
+      if (fragment) {
+        request.fragment_id = fragment;
+      } else {
+        const fields = new FormData(searchForm);
+        const company = fields.get("company").trim();
+        const year = fields.get("year").trim();
+        if (company) request.company = company;
+        if (year) request.year = Number(year);
+      }
+      const answer = await api(fragment ? "/qa/fragment" : "/qa/search", {
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify(request),
+      });
+      displayAnswer(answer, question, answer.id || fragment);
+      byId("ask-status").textContent = "已收到回答。";
+    } catch (error) {
+      byId("ask-status").textContent = error.message;
+    } finally {
+      asking = false;
+      byId("send").disabled = false;
+    }
+  };
+  search(0);
+  loadCompanies();
+</script>
+</body>
+</html>

@@ -25,7 +25,15 @@ python -m uvicorn finqa_workbench.api:app --reload
 
 模型问答请复制 .env.example 为 .env，填写模型服务地址、模型名和密钥后重新启动，再提交 {"sample":6}。计算案例可以离线运行。数据或产物在其他位置时，可通过 FINQA_ROOT 指向包含 data 和 artifacts 的工作目录。
 
-## 自动计算
+## 查找财报片段
+
+启动服务后，打开 http://127.0.0.1:8000/ 进入网页工作台。可以直接用中文或英文提问，也可以从下拉列表选择公司和已收录的财报年份来缩小范围。点击列表中的片段可以预览，并把后续提问限定在该片段。
+
+`POST /qa/search` 接收问题和可选的 `company`、`year`。系统在筛选范围内对正文与表格证据运行 BM25，取最高分证据所在的片段作答。响应里的 `fragment` 记录自动选中的来源，具体证据和计算过程随回答返回。
+
+在 Swagger 中调用 `GET /fragments`，例如填入 `company=AON` 和 `year=2010`。也可以用 `fragment_id` 匹配部分 ID。用 `offset` 和 `limit` 翻页。将结果中的完整 `fragment_id` 传给 `GET /fragments/preview`，可查看正文和表格摘录。
+
+## 自由提问与自动计算
 
 在 Swagger 的 `POST /qa/fragment` 可对已导入的 FinQA 开发集片段自由提问。使用数据中的完整 `id` 作为 `fragment_id`，接口按提交的问题在指定片段内实时检索。默认取前 5 条证据，也可指定 `top_k: 10`。
 

@@ -128,18 +128,28 @@ def calculate_text_amounts(operation, references, retrieved):
     return response
 
 
-def automatic_units(operation, operands):
+AMOUNT_SCALE = re.compile(r"\b(?:in\s+(thousands|millions|billions)(\s+of\s+dollars)?|"
+                          r"(thousands|millions|billions)\s+of\s+dollars)\b", re.I)
+
+
+def automatic_units(operation, operands, sample):
     """Infer only units explicitly supported by a selected cell or its header."""
     count_headers = {op["row_label"]: op for op in operands
                      if re.match(r"number of \w", op["column_header"], re.I)}
     units = []
+    before = sample.get("pre_text", [])
+    caption = before[-1] if before else ""
+    caption_scale = AMOUNT_SCALE.search(caption)
+    if not re.search(r"\b(?:as follows|following table|table below)\b", caption, re.I):
+        caption_scale = None
     for op in operands:
         header = op["column_header"]
         anchor = op["source_anchor"]
         count = re.match(r"number of (.+)", header, re.I)
-        scale = re.search(r"\b(thousands|millions|billions) of dollars\b",
-                          f"{header} {op['row_label']}", re.I)
+        scale_text = f"{header} {op['row_label']}"
+        scale = AMOUNT_SCALE.search(scale_text)
         count_peer = count_headers.get(op["row_label"])
+        source_text = None
         if count:
             unit = ("count", count[1].casefold(), count[1])
         elif "$" in op["raw"] and count_peer and re.search(
@@ -147,24 +157,37 @@ def automatic_units(operation, operands):
         ) and op["cell"].split(":")[0] == count_peer["cell"].split(":")[0]:
             entity = count_peer["column_header"][len("number of "):].casefold()
             unit = ("unit_price", entity, f"dollars per {entity}")
-        elif scale:
-            label = scale[1].casefold()
-            unit = ("money", label, f"{label} of dollars")
+        elif scale or caption_scale:
+            if not scale:
+                scale = caption_scale
+                scale_text = caption
+                anchor = f"{anchor.rsplit('-', 1)[0]}-text_{len(before) - 1}"
+                source_text = caption
+            label = (scale[1] or scale[3]).casefold()
+            dollars = bool(scale[2] or scale[3] or "$" in op["raw"]
+                           or re.search(r"\bdollars\s+in\s+(?:thousands|millions|billions)\b", scale_text, re.I))
+            unit = ("money", label, f"{label} of dollars") if dollars else ("scale", label, label)
         else:
             unit = None
         units.append(unit)
         op["unit"] = unit[2] if unit else None
         op["unit_source_anchor"] = anchor if unit else None
+        if source_text is not None:
+            op["unit_source_text"] = source_text
 
     first, second = units
     common = first and second and first[:2] == second[:2]
-    if first and second and not common and operation != "multiply":
+    common_scale = (first and second and first[0] in ("money", "scale")
+                    and second[0] in ("money", "scale") and first[1] == second[1])
+    if first and second and not (common or common_scale) and operation != "multiply":
         raise ValueError("两个操作数的单位或金额规模不一致")
 
     if operation in ("percent_change", "percent_of", "divide"):
         return ("比值" if operation == "divide" else "%", bool(common))
     if operation in ("add", "subtract") and common:
-        return first[2], True
+        return first[2], first[0] != "scale"
+    if operation in ("add", "subtract") and common_scale:
+        return first[1], False
     if operation == "multiply" and first and second:
         by_dimension = {unit[0]: unit[1] for unit in units}
         if "count" in by_dimension and by_dimension["count"] == by_dimension.get("unit_price"):
@@ -203,7 +226,7 @@ def calculate(operation, cells, sample, retrieved, unit_key, *, infer_units=Fals
         unit = match[1].lower()
         unit_anchor = sources[unit_key]["source_anchor"]
 
-    inferred = automatic_units(operation, operands) if infer_units else None
+    inferred = automatic_units(operation, operands, sample) if infer_units else None
     a, b = (Decimal(op["value"]) for op in operands)
     if operation in ("divide", "percent_change", "percent_of") and b == 0:
         raise ValueError("分母为零")
